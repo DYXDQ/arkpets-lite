@@ -1,7 +1,9 @@
 {
   "abis": [
     "arm64-v8a",
-    "armeabi-v7a"
+    "armeabi-v7a",
+    "x86",
+    "x86_64"
   ],
   "assets": [
     {
@@ -42,10 +44,9 @@
     "stableMode": true,
     "volumeUpcontrol": false,
     "permissions": [
-      "accessibility_services",
       "draw_overlay"
     ],
-    "serviceDesc": "使得分层渲染得以不透明",
+    "serviceDesc": "可选：仅在开启「无障碍覆盖层」时使用，让分层渲染的角色保持完全不透明。不开启也能正常使用。",
     "splashIcon": "res/splashIcon.png",
     "splashText": "ArkPets Lite Loading..."
   },
@@ -65,5 +66,5 @@
   },
   "sourcePath": "/storage/emulated/0/脚本/arkpets-lite/main.js",
   "versionCode": 4,
-  "versionName": "1.4.0"
+  "versionName": "1.4.3"
 }

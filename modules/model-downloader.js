@@ -125,6 +125,7 @@ function extractModels(zipPath, shouldCancel) {
         var zip = new java.util.zip.ZipFile(new java.io.File(zipPath));
         var entries = zip.entries();
         var targetDir = new java.io.File(baseDir());
+        var targetRoot = String(targetDir.getCanonicalPath()) + "/";
         var count = 0;
 
         while (entries.hasMoreElements()) {
@@ -144,6 +145,8 @@ function extractModels(zipPath, shouldCancel) {
             if (relative.indexOf("/") < 0 && relative !== "models_data.json") continue;
 
             var outFile = new java.io.File(targetDir, relative);
+            // 防 zip slip：条目路径含 ../ 时会写到 res 目录之外
+            if (String(outFile.getCanonicalPath()).indexOf(targetRoot) !== 0) continue;
             outFile.getParentFile().mkdirs();
 
             var ins = zip.getInputStream(entry);

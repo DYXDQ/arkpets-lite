@@ -42,16 +42,22 @@ const DEFAULT_CONFIG = {
 
 function loadConfig() {
     const oldVersion = storage.get("config_version");
-    if (oldVersion !== CONFIG_VERSION) {
-        storage.clear();
+    if (oldVersion === undefined || oldVersion === null) {
+        // 首次运行：写入默认值
         saveConfig(DEFAULT_CONFIG);
         return Object.assign({}, DEFAULT_CONFIG);
     }
-    const keys = Object.keys(DEFAULT_CONFIG);
-    const config = {};
-    for (let i = 0; i < keys.length; i++) {
-        const key = keys[i];
-        const stored = storage.get(key);
+    if (oldVersion !== CONFIG_VERSION) {
+        // 版本变化：保留用户已有的设置，新增的键在下面自动补默认值；
+        // 已从 DEFAULT_CONFIG 删除的旧键不会被读取，无需清空存储
+        storage.put("config_version", CONFIG_VERSION);
+    }
+    var keys = Object.keys(DEFAULT_CONFIG);
+    var config = {};
+    // 注意：Rhino 里循环体内的 const 只会赋值一次，后续迭代 key 永远是第一个键，这里必须用 var
+    for (var i = 0; i < keys.length; i++) {
+        var key = keys[i];
+        var stored = storage.get(key);
         if (stored !== undefined && stored !== null) {
             config[key] = stored;
         } else {
@@ -62,8 +68,8 @@ function loadConfig() {
 }
 
 function saveConfig(config) {
-    const keys = Object.keys(config);
-    for (let i = 0; i < keys.length; i++) {
+    var keys = Object.keys(config);
+    for (var i = 0; i < keys.length; i++) {
         storage.put(keys[i], config[keys[i]]);
     }
     // 自动保存为当前角色的个人配置

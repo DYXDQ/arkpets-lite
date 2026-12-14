@@ -7,6 +7,10 @@ var overlayWindow = require("./overlay-window.js");
 var petWindow = null;
 var hitWindow = null;
 var isPetRunning = false;
+// 启动中（后台读取模型、拼 HTML）：此时 isPetRunning 仍为 false，需要单独防止重复启动
+var isPetStarting = false;
+// 每次启动/销毁递增；后台线程回到 UI 线程时比对，过期的启动直接丢弃
+var startGen = 0;
 var currentConfig = null;
 var SPINE_JS = null;
 function cacheDir() { return context.getCacheDir().getAbsolutePath(); }
@@ -176,16 +180,25 @@ function makeWebViewSettings(wv) {
 }
 
 function createPetWindow(config) {
-    if (isPetRunning) { toast("桌宠已在运行中"); return; }
+    if (isPetRunning || isPetStarting) { toast("桌宠已在运行中"); return; }
     if (!ensureSpineJs()) { toast("缺少 spine-webgl.js"); return; }
     stopWalkTimer();
+    isPetStarting = true;
+    var myGen = ++startGen;
+    // 启动失败/被取消时调用；只清理属于本次启动的状态
+    var endStarting = function() { if (myGen === startGen) isPetStarting = false; };
     currentConfig = config;
     useFullscreen = config.fullscreen_render === true;
     hitOnTop = config.hit_window_on_top !== false;
     // 无障碍覆盖层只在分层模式下有意义（单窗口本身可触摸，不会被压透明度）
     useA11yOverlay = useFullscreen && config.a11y_overlay === true && overlayWindow.canUse();
     if (useFullscreen && config.a11y_overlay === true && !useA11yOverlay) {
-        toast("未检测到无障碍服务，已回退普通悬浮窗（角色仍会略透明）");
+        toast("未开启无障碍服务，本次使用普通悬浮窗（角色会略透明）。开启后重新启动桌宠即可");
+        try {
+            var it = new android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(it);
+        } catch(e) {}
     }
 
     var cfg_scale = num(config.display_scale, 1.0);
@@ -236,7 +249,7 @@ function createPetWindow(config) {
             var skinDir = files.join(files.cwd(), "res", config.character_asset);
             var fl;
             try { fl = files.listDir(skinDir) || []; }
-            catch(e) { ui.run(function() { toast("读取模型目录失败"); }); return; }
+            catch(e) { endStarting(); ui.run(function() { toast("读取模型目录失败"); }); return; }
             var skF = null, atF = null, pnF = null;
             for (var i = 0; i < fl.length; i++) {
                 if (fl[i].endsWith(".skel")) skF = fl[i];
@@ -248,6 +261,7 @@ function createPetWindow(config) {
                 if (!skF) miss.push(".skel");
                 if (!atF) miss.push(".atlas");
                 if (!pnF) miss.push(".png");
+                endStarting();
                 ui.run(function() { toast("模型文件不完整，缺少: " + miss.join(" ")); });
                 return;
             }
@@ -335,60 +349,77 @@ function createPetWindow(config) {
 
             ui.run(function() {
                 try {
+                    // 启动期间用户点了停止（或又开始了新一轮），本次结果作废
+                    if (myGen !== startGen) return;
                     // 只关闭上一轮的窗口，不改变本次的运行状态
                     closeWindows();
 
                     var wv, hitWv = null;
 
-                    // 统一入口：优先用无障碍覆盖层（不会被系统压到 0.8 不透明度），失败则回退 floaty
-                    var makeWindow = function(view, w, h, x, y) {
-                        if (useA11yOverlay) {
-                            try {
-                                return overlayWindow.create(view, w, h, x, y);
-                            } catch (e) {
-                                console.error("无障碍覆盖层创建失败: " + e);
-                                useA11yOverlay = false;
-                                toast("无障碍悬浮层不可用，已回退（画面仍会略透明）");
-                            }
+                    // 创建一个窗口，返回 {win, root}：win 用于定位/关闭，root 用于按 id 取控件
+                    //  a11y=true  - 无障碍覆盖层，需要自己 inflate 出 View
+                    //  a11y=false - floaty.rawWindow，只接受 XML 布局（传入已 inflate 的 View 会报错）
+                    var makeWindow = function(a11y, layout, w, h, x, y) {
+                        if (a11y) {
+                            var view = ui.inflate(layout, null, false);
+                            return { win: overlayWindow.create(view, w, h, x, y), root: view };
                         }
-                        var fw = floaty.rawWindow(view);
+                        var fw = floaty.rawWindow(layout);
                         try { fw.setPosition(Math.round(x), Math.round(y)); } catch(e) {}
-                        return fw;
+                        return { win: fw, root: fw };
                     };
 
                     // 渲染窗口始终为角色大小（与单层一致），双层额外叠加一个触控窗口
-                    var createRenderWindow = function() {
-                        var view = ui.inflate(
-                            <vertical><webview id="wv" w={sizeW + "px"} h={sizeH + "px"} /></vertical>, null, false
-                        );
-                        wv = view.wv;
+                    var createRenderWindow = function(a11y) {
+                        var r = makeWindow(a11y,
+                            <vertical><webview id="wv" w={sizeW + "px"} h={sizeH + "px"} /></vertical>,
+                            sizeW, sizeH, petPos.x, petPos.y);
+                        petWindow = r.win;
+                        wv = r.root.wv;
                         makeWebViewSettings(wv);
-                        petWindow = makeWindow(view, sizeW, sizeH, petPos.x, petPos.y);
-                        try { petWindow.setPosition(Math.round(petPos.x), Math.round(petPos.y)); } catch(e) {}
                     };
 
                     // 触控窗口：略小于角色窗口，只负责拖动与点击，内容完全透明
                     // 它可能压在渲染窗口之上，所以必须保证自身完全透明，否则会给角色蒙上一层淡雾
-                    var createHitWindow = function() {
-                        var view = ui.inflate(
-                            <vertical><frame id="hit" w={hitsizeW + "px"} h={hitsizeH + "px"} bg="#00FFFFFF" /></vertical>, null, false
-                        );
-                        hitWv = view.hit;
+                    var createHitWindow = function(a11y) {
+                        var r = makeWindow(a11y,
+                            <vertical><frame id="hit" w={hitsizeW + "px"} h={hitsizeH + "px"} bg="#00FFFFFF" /></vertical>,
+                            hitsizeW, hitsizeH, petPos.x + petCenterOff.x, petPos.y + petCenterOff.y);
+                        hitWindow = r.win;
+                        hitWv = r.root.hit;
                         hitWv.setBackgroundColor(android.graphics.Color.TRANSPARENT);
-                        hitWindow = makeWindow(view, hitsizeW, hitsizeH, petPos.x + petCenterOff.x, petPos.y + petCenterOff.y);
-                        try { hitWindow.setPosition(Math.round(petPos.x + petCenterOff.x), Math.round(petPos.y + petCenterOff.y)); } catch(e) {}
                     };
 
                     // 后创建的悬浮窗位于上层：
                     //  触控窗口置顶 → 先建渲染窗口，再建触控窗口（默认）
                     //  渲染窗口置顶 → 先建触控窗口，再建渲染窗口
                     // 渲染窗口在两种顺序下都设为不可触摸，触摸会穿透到下面的触控窗口
-                    if (useFullscreen && !hitOnTop) {
-                        createHitWindow();
-                        createRenderWindow();
+                    // 两个窗口必须同一种类型：系统按窗口类型分层（无障碍覆盖层永远在普通悬浮窗之上），
+                    // 混用会让「上下关系」设置失效
+                    var createAll = function(a11y) {
+                        if (useFullscreen && !hitOnTop) {
+                            createHitWindow(a11y);
+                            createRenderWindow(a11y);
+                        } else {
+                            createRenderWindow(a11y);
+                            if (useFullscreen) createHitWindow(a11y);
+                        }
+                    };
+
+                    if (useA11yOverlay) {
+                        try {
+                            createAll(true);
+                        } catch (e) {
+                            // 任一窗口失败就整体回退，避免一层无障碍、一层普通悬浮窗
+                            console.error("无障碍覆盖层创建失败: " + e);
+                            closeWindows();
+                            wv = null; hitWv = null;
+                            useA11yOverlay = false;
+                            toast("无障碍悬浮层不可用，已回退（画面仍会略透明）");
+                            createAll(false);
+                        }
                     } else {
-                        createRenderWindow();
-                        if (useFullscreen) createHitWindow();
+                        createAll(false);
                     }
 
                     if (useFullscreen) {
@@ -449,6 +480,7 @@ function createPetWindow(config) {
                     wv.loadUrl("file:" + tmpPath);
                     petWv = wv;
                     isPetRunning = true;
+                    isPetStarting = false;
                     startWalkTimer();
                     toast("桌宠已启动");
                 } catch(e) {
@@ -459,6 +491,7 @@ function createPetWindow(config) {
             });
         } catch(e) {
             console.error("后台准备失败: " + e);
+            endStarting();
             ui.run(function() { toast("渲染准备失败: " + e); });
         }
     });
@@ -472,6 +505,9 @@ function closeWindows() {
 }
 
 function destroyPetWindow() {
+    // 作废正在进行的启动，并允许立刻重新启动
+    startGen++;
+    isPetStarting = false;
     stopWalkTimer();
     closeWindows();
     isPetRunning = false;
